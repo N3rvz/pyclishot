@@ -7,8 +7,9 @@ from html import escape
 from .glyphs import columns, pieces, shortened
 from .theme import ADVANCE, BAR, CHAR_WIDTH, CYAN, DARK, FG, FONT_FAMILY, FONT_SIZE, LINE_HEIGHT, MIN_COLS, MUTED, OUTER, PAD, TITLE_SIZE, TITLE_X, Style, Theme
 
-Segment = tuple[str, str | None, bool]  # text, color (one of the theme or "#rrggbb", None: default foreground), bold
-Line = list[Segment]  # an empty list is a blank line
+Segment = tuple[str, str | None, str | None, bool]  # text, foreground, background, bold
+OldSegment = tuple[str, str | None, bool]
+Line = list[Segment | OldSegment]  # an empty list is a blank line
 BOLD = ' font-weight="bold"'
 RADIUS = 12  # of the corners of the window
 GLOW_BLUR, GLOW_DROP, GLOW_OPACITY = 14, 10, 0.28  # the glow is a blurred copy of the window, a little lower
@@ -28,13 +29,26 @@ KALI_SIGN = "㉿"
 UNDRAWABLE = dict.fromkeys([*range(0x09), 0x0B, 0x0C, *range(0x0E, 0x20), *range(0x7F, 0xA0), 0x2028, 0x2029, *range(0xD800, 0xE000), 0xFFFE, 0xFFFF])
 
 
+def values(segment: Segment | OldSegment) -> Segment:
+    """Accept the old three-item segment form used by callers that do not need a background."""
+    if len(segment) == 3:
+        text, color, bold = segment
+        return text, color, None, bold
+    return segment
+
+
+def normalized(line: Line) -> Line:
+    """Give every segment the four fields used by the renderer."""
+    return [(text.translate(UNDRAWABLE), color, background, bold) for text, color, background, bold in map(values, line)]
+
+
 def placed(line: Line, x: float, advance: float, theme: Theme) -> str | None:
     """The <tspan> elements of a line that has a character to draw apart, each with its place; None for a plain line.
 
     Where the font lacks a character, the renderer takes it from a font of the system, and may then draw all the
     text around it with that font. So such a character is drawn alone, and the text after it starts on its column.
     """
-    parts = [(pieces(text, bold), color, bold) for text, color, bold in line]
+    parts = [(pieces(text, bold), color, bold) for text, color, _, bold in map(values, line)]
     if all(plain for cut, _, _ in parts for _, _, plain in cut):
         return None
     out, column = [], 0
@@ -48,18 +62,19 @@ def placed(line: Line, x: float, advance: float, theme: Theme) -> str | None:
 def without_signs(line: Line) -> tuple[Line, list[tuple[int, str | None, bool]]]:
     """The line with two blanks where it has the sign of Kali, and where each sign was: its column, its color, whether it is bold."""
     signs: list[tuple[int, str | None, bool]] = []
-    if not any(KALI_SIGN in text for text, _, _ in line):
+    if not any(KALI_SIGN in values(segment)[0] for segment in line):
         return line, signs
     kept: Line = []
     column = 0
-    for text, color, bold in line:
+    for segment in line:
+        text, color, background, bold = values(segment)
         *before, last = text.split(KALI_SIGN)
         for chunk in before:
             column += columns(chunk)
             signs.append((column, color, bold))
             column += 2  # it is a wide character
         column += columns(last)
-        kept.append((text.replace(KALI_SIGN, "  "), color, bold))
+        kept.append((text.replace(KALI_SIGN, "  "), color, background, bold))
     return kept, signs
 
 
@@ -70,6 +85,21 @@ def kali_sign(x: float, y: float, color: str, bold: bool) -> str:
         f'<circle cx="{middle}" cy="{y - 5}" r="6.1" fill="none" stroke="{color}" stroke-width="{1.5 if bold else 1.1}"/>'
         f'<text x="{middle}" y="{y - 2}" font-size="8.5" font-weight="bold" text-anchor="middle" fill="{color}">K</text>'
     )
+
+
+def background_rects(line: Line, x: float, y: float, advance: float, theme: Theme) -> list[str]:
+    """Draw the background of each colored run behind the line's text."""
+    rects = []
+    column = 0
+    for text, _, background, _ in line:
+        width = columns(text)
+        if background is not None and width:
+            rects.append(
+                f'<rect x="{round(x + column * advance, 2)}" y="{round(y - FONT_SIZE + 3, 2)}" '
+                f'width="{round(width * advance, 2)}" height="{FONT_SIZE + 3}" fill="{theme.shade(background)}"/>'
+            )
+        column += width
+    return rects
 
 
 def window_buttons(theme: Theme, right: float, middle: float) -> list[str]:
@@ -146,13 +176,13 @@ def build_svg(
     outer = OUTER if background else NO_MARGIN
     windows = [
         # the title and the handle are written on the bar
-        ([[(text.translate(UNDRAWABLE), color, bold) for text, color, bold in line] for line in shown], name.translate(UNDRAWABLE) if title_bar else "")
+        ([normalized(line) for line in shown], name.translate(UNDRAWABLE) if title_bar else "")
         for shown, name in ((lines, title), *below)
     ]
     handles = [social.translate(UNDRAWABLE).strip() if title_bar else "", *[""] * len(below)]
     style = theme.style
     left, right = bar_ends(style)
-    cols = max((sum(columns(text) for text, _, _ in line) for shown, _ in windows for line in shown), default=0)
+    cols = max((sum(columns(text) for text, _, _, _ in line) for shown, _ in windows for line in shown), default=0)
     win_w = by_lines = round(max(cols, MIN_COLS) * CHAR_WIDTH + 2 * PAD)
     titles = []
     for (_, name), handle in zip(windows, handles, strict=True):
@@ -228,8 +258,12 @@ def framed(lines: list[Line], title: str | None, social: str, plain: bool, theme
     for line in lines:
         if line:
             line, signs = without_signs(line)
+            line = normalized(line)
+            svg += background_rects(line, x0, row, CHAR_WIDTH, theme)
             spans = placed(line, x0, CHAR_WIDTH, theme)
-            spans = spans or "".join(f'<tspan fill="{theme.shade(color)}"{BOLD if bold else ""}>{escape(text)}</tspan>' for text, color, bold in line)
+            spans = spans or "".join(
+                f'<tspan fill="{theme.shade(color)}"{BOLD if bold else ""}>{escape(text)}</tspan>' for text, color, background, bold in line
+            )
             svg.append(f'<text x="{x0}" y="{row}" font-size="{FONT_SIZE}" xml:space="preserve">{spans}</text>')
             svg += [kali_sign(x0 + column * CHAR_WIDTH, row, theme.shade(color), bold) for column, color, bold in signs]
         row += LINE_HEIGHT

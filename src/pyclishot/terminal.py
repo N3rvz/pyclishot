@@ -50,13 +50,21 @@ VARIABLE = re.compile(r"[A-Za-z_]\w*=")  # NAME=value before a command
 NUMERIC = re.compile(r"-?\d+(?:\.\d+)?")
 BEFORE_A_COMMAND = ("sudo", "doas", "pkexec", "command", "builtin", "exec", "noglob", "nocorrect")  # the name of the program comes after it
 
-Cell = tuple[str, str | None, bool]  # character, color (None: default foreground), bold; no character: the second half of a wide one
-BLANK: Cell = (" ", None, False)
+Cell = tuple[str, str | None, str | None, bool]  # character, foreground, background, bold; no character: the second half of a wide one
+BLANK: Cell = (" ", None, None, False)
 
 
 def number(text: str) -> int:
     """The value of a parameter, 0 when it has none. Past nine digits, a number is as large as any other."""
     return int(text[:9]) if text.isdigit() else 0
+
+
+def segment_values(segment: tuple) -> tuple[str, str | None, str | None, bool]:
+    """Read both the old three-field segments and segments that carry a background."""
+    if len(segment) == 3:
+        text, color, bold = segment
+        return text, color, None, bold
+    return segment
 
 
 def palette_color(kind: str, values: Sequence[str], palette: Sequence[str] = ANSI) -> str | None:
@@ -81,33 +89,36 @@ def palette_color(kind: str, values: Sequence[str], palette: Sequence[str] = ANS
 
 
 def runs(cells: Iterable[Cell | None]) -> Line:
-    """Group the cells of a line into (text, color, bold) runs, without the blanks that end the line.
+    """Group the cells of a line into (text, foreground, background, bold) runs, without trailing blanks.
 
     A wide character takes two cells. When something was written over one of them, the other one shows a blank.
     """
-    out: list[tuple[list[str], str | None, bool]] = []
+    out: list[tuple[list[str], str | None, str | None, bool]] = []
     half = False  # this cell is the second half of the wide character before it
     for cell, after in pairwise([*cells, None]):
         if half:
             half = False
             continue
-        char, color, bold = cell or BLANK
+        char, color, background, bold = cell or BLANK
         if not char:
             char = " "
         elif width(char[0]) == 2:
             half = after is None or not after[0]  # an erased cell too: the character is still there
             if not half:
                 char = " "
-        if out and out[-1][1] == color and out[-1][2] == bold:
+        if out and out[-1][1] == color and out[-1][2] == background and out[-1][3] == bold:
             out[-1][0].append(char)
         else:
-            out.append(([char], color, bold))
-    line = [("".join(chars), color, bold) for chars, color, bold in out]
-    while line and not line[-1][0].strip():
+            out.append(([char], color, background, bold))
+    line = [("".join(chars), color, background, bold) for chars, color, background, bold in out]
+    while line and line[-1][2] is None and not line[-1][0].strip():
         line.pop()
     if line:
-        text, color, bold = line[-1]
-        line[-1] = (text.rstrip(), color, bold)
+        text, color, background, bold = line[-1]
+        if background is None:
+            line[-1] = (text.rstrip(), color, background, bold)
+    if all(background is None for _, _, background, _ in line):
+        return [(text, color, bold) for text, color, _, bold in line]
     return line
 
 
@@ -132,7 +143,7 @@ class Screen:
         self.color: str | None = None
         self.bold = self.dim = False
         self.concealed = False  # what is written takes its place and is not shown: a password that a program echoes
-        self.saved = (0, 0, None, False, False)
+        self.saved = (0, 0, None, None, False, False)
         self.main: tuple | None = None  # the main screen, while the alternate one is shown
         self.kept: tuple | None = None  # the cursor of the main screen, for the mode that puts it back
         self.region = (0, self.rows - 1)  # the first and the last of the rows that scroll: a program can keep the others still
@@ -140,6 +151,7 @@ class Screen:
         self.graphics = [False, False]  # for each of the two character sets that a program can choose: it draws boxes
         self.shifted = 0  # the character set in use
         self.home = False  # the cursor was just sent to the top left corner: erasing from there clears the screen
+        self.background: str | None = None
 
     def shown(self) -> list[Line]:
         """The lines above the screen and on it, without the blank ones at the end."""
@@ -241,7 +253,9 @@ class Screen:
             self.lines[end + n : end + n] = [[] for _ in range(-n)]
 
     def write(self, text: str) -> None:
-        color, bold = dimmed(self.color) if self.dim else self.color, self.bold
+        color = dimmed(self.color) if self.dim else self.color
+        background = self.background
+        bold = self.bold
         if self.concealed:
             text = " " * columns(text)
         elif self.graphics[self.shifted]:
@@ -254,7 +268,7 @@ class Screen:
                 if x > 0 and line[x] and not line[x][0]:  # the second half of a wide character
                     x -= 1
                 if x >= 0 and (before := line[x]) and len(before[0]) < MARKS:
-                    line[x] = (before[0] + char, before[1], before[2])
+                    line[x] = (before[0] + char, before[1], before[2], before[3])
                 continue
             if self.x + size > self.cols:  # no room left on the line
                 if self.wrap:
@@ -267,7 +281,7 @@ class Screen:
                     continue
             line = self.line()
             line.extend([None] * (self.x - len(line)))  # the cells that a cursor move went over
-            line[self.x : self.x + size] = [(char, color, bold), ("", color, bold)][:size]
+            line[self.x : self.x + size] = [(char, color, background, bold), ("", color, background, bold)][:size]
             self.x = self.x + size if self.wrap else min(self.x + size, self.cols - 1)
             self.last = char
 
@@ -410,10 +424,10 @@ class Screen:
             self.top, self.y = 0, self.y - self.top
 
     def save(self) -> None:
-        self.saved = (self.column(), self.y - self.top, self.color, self.bold, self.dim)
+        self.saved = (self.column(), self.y - self.top, self.color, self.background, self.bold, self.dim)
 
     def restore(self) -> None:
-        self.x, row, self.color, self.bold, self.dim = self.saved
+        self.x, row, self.color, self.background, self.bold, self.dim = self.saved
         self.y = self.top + row
 
     def alternate(self, on: bool, with_cursor: bool) -> None:
@@ -425,7 +439,7 @@ class Screen:
         row = self.y - self.top
         if on and self.main is None:
             if with_cursor:
-                self.kept = (self.x, row, self.color, self.bold, self.dim)
+                self.kept = (self.x, row, self.color, self.background, self.bold, self.dim)
             self.main = (self.lines, self.top)
             self.lines, self.top, self.y = [], 0, row
         elif not on:
@@ -433,11 +447,11 @@ class Screen:
                 self.lines, self.top = self.main
                 self.main = None
             if with_cursor and self.kept:
-                self.x, row, self.color, self.bold, self.dim = self.kept
+                self.x, row, self.color, self.background, self.bold, self.dim = self.kept
             self.y = self.top + row
 
     def style(self, params: str) -> None:
-        """Colors, bold and concealed text. Backgrounds, italic, underline and reverse video are read and not drawn."""
+        """Colors, bold, concealed text and backgrounds. Italic, underline and reverse video are read and not drawn."""
         codes = params.split(";")
         i = 0
         while i < len(codes):
@@ -445,7 +459,7 @@ class Screen:
             i += 1
             n = number(code)
             if n == 0:
-                self.color, self.bold, self.dim, self.concealed = None, False, False, False
+                self.color, self.background, self.bold, self.dim, self.concealed = None, None, False, False, False
             elif n in (8, 28):
                 self.concealed = n == 8
             elif n == 1:
@@ -460,6 +474,12 @@ class Screen:
                 self.color = self.palette[n - 82]
             elif n == 39:
                 self.color = None
+            elif 40 <= n <= 47:
+                self.background = self.palette[n - 40]
+            elif 100 <= n <= 107:
+                self.background = self.palette[n - 92]
+            elif n == 49:
+                self.background = None
             elif n in (38, 48, 58):  # a color of the text, of the background or of the underline, with the values that say which
                 if inner:  # 38:5:N, 38:2:R:G:B or 38:2:colorspace:R:G:B
                     kind, *values = inner.split(":")
@@ -471,6 +491,8 @@ class Screen:
                     i += 1 + size
                 if n == 38 and (color := palette_color(kind, values, self.palette)):
                     self.color = color
+                if n == 48 and (color := palette_color(kind, values, self.palette)):
+                    self.background = color
 
 
 def collapse_layers(lines: list[Line]) -> list[Line]:
@@ -478,7 +500,7 @@ def collapse_layers(lines: list[Line]) -> list[Line]:
     out: list[Line] = []
     place: dict[str, int] = {}  # where the line of each layer of the pull or push under way is
     for line in lines:
-        text = "".join(text for text, _, _ in line)
+        text = "".join(segment_values(segment)[0] for segment in line)
         if PULL_OR_PUSH.search(text):
             place = {}
         layer = LAYER.match(text)
@@ -495,15 +517,20 @@ def recolor(segs: Line, rules: Iterable[tuple[re.Pattern[str], str]]) -> Line:
     """Color the matches of each (regex, color) rule, inside uncolored runs only."""
     for rx, color in rules:
         new: Line = []
-        for t, c, b in segs:
+        for segment in segs:
+            t, c, background, b = segment_values(segment)
+            old = len(segment) == 3
             if c is not None:
-                new.append((t, c, b))
+                new.append((t, c, b) if old else (t, c, background, b))
                 continue
             last = 0
             for m in rx.finditer(t):
-                new += [(t[last : m.start()], None, b), (m.group(), color, b)]
+                if old:
+                    new += [(t[last : m.start()], None, b), (m.group(), color, b)]
+                else:
+                    new += [(t[last : m.start()], None, background, b), (m.group(), color, background, b)]
                 last = m.end()
-            new.append((t[last:], None, b))
+            new.append((t[last:], None, b) if old else (t[last:], None, background, b))
         segs = [s for s in new if s[0]]
     return segs
 
@@ -526,7 +553,8 @@ def output_lines(
     lines = []
     for line in collapse_layers(screen.shown()):
         if is_cut_mark(line):  # where a saved output was cut by hand
-            line = [("".join(text for text, _, _ in line), DIM, False)]
+            text = "".join(segment_values(segment)[0] for segment in line)
+            line = [(text, DIM, False)] if all(len(segment) == 3 for segment in line) else [(text, DIM, None, False)]
         lines.append(recolor(line, links))
     return lines
 
@@ -616,8 +644,10 @@ def prompt_rows(command: str, highlights: Sequence[str], cols: int, style: Style
     cut = False
     for line in (*(stamped(line, when) for line in style.prompt[:-1]), prompt_line(command, highlights, style, when)):
         screen = Screen(cols)
-        for text, color, bold in line:
+        for segment in line:
+            text, color, background, bold = segment_values(segment)
             screen.color, screen.bold = color, bold
+            screen.background = background
             screen.write(text)
         lines += screen.shown()
         cut = cut or screen.wrapped
@@ -630,7 +660,7 @@ def prompt_lines(command: str, highlights: Sequence[str] = (), cols: int = 120, 
 
 
 def is_cut_mark(line: Line) -> bool:
-    return "".join(text for text, _, _ in line).strip() == "…"
+    return "".join(segment_values(segment)[0] for segment in line).strip() == "…"
 
 
 def ends_only(lines: list[Line], head: int | None, tail: int | None) -> list[Line]:
@@ -706,7 +736,7 @@ def windows(
     ]
     # the width of the windows without the commands that have no room: these are then cut at that width, not at the widest one
     whole = [line for group in drawn for _, _, prompt, cut, output in group for line in ([] if cut else prompt) + output]
-    needed = max([cols, *(sum(columns(text) for text, _, _ in line) for line in whole)])
+    needed = max([cols, *(sum(columns(segment_values(segment)[0]) for segment in line) for line in whole)])
     pictured: list[list[Line]] = []
     for group in drawn:
         lines: list[Line] = []

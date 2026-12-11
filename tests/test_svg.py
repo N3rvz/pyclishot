@@ -220,6 +220,18 @@ def test_segments_become_colored_spans():
     assert svg.count('xml:space="preserve"') == 2  # the blank line draws nothing
 
 
+def test_background_segments_are_rectangles_behind_the_text():
+    svg, _, _ = build_svg([[(" X ", None, BLUE, False), ("plain", None, None, False)]], "title")
+    rect = f'fill="{DARK.shade(BLUE)}"'
+    assert rect in svg
+    assert svg.index(rect) < svg.index('<text x="74"')
+
+
+def test_segments_without_background_do_not_draw_a_text_rectangle():
+    svg, _, _ = build_svg([[("plain", None, None, False)]], "title")
+    assert f'fill="{DARK.shade(BLUE)}"' not in svg
+
+
 def parts(color):
     """The red, green and blue of a color, from 0 to 1."""
     return [int(color[i : i + 2], 16) / 255 for i in (1, 3, 5)]

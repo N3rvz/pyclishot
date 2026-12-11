@@ -43,7 +43,7 @@ MORNING = datetime(2026, 12, 10, 9, 26, 28, tzinfo=CET)  # when a command was ru
 
 
 def plain(raw, cols=120):
-    return ["".join(text for text, _, _ in line) for line in output_lines(raw, cols)]
+    return ["".join(segment[0] for segment in line) for line in output_lines(raw, cols)]
 
 
 def small(raw):
@@ -404,8 +404,8 @@ def test_a_dim_text_keeps_its_color_and_its_weight_until_it_is_no_longer_dim():
 def test_codes_after_a_color_are_read():
     assert output_lines("\x1b[38;5;203;1mtext", 120) == [[("text", "#ff5f5f", True)]]
     assert output_lines("\x1b[38;2;1;2;3;1mtext", 120) == [[("text", "#010203", True)]]
-    assert output_lines("\x1b[48;5;22;31mtext", 120) == [[("text", RED, False)]]
-    assert output_lines("\x1b[48;2;1;2;3;1mtext", 120) == [[("text", None, True)]]
+    assert output_lines("\x1b[48;5;22;31mtext", 120) == [[("text", RED, "#005f00", False)]]
+    assert output_lines("\x1b[48;2;1;2;3;1mtext", 120) == [[("text", None, "#010203", True)]]
     assert output_lines("\x1b[58:5:9;4:3;32mtext", 120) == [[("text", GREEN, False)]]  # underline color and style
 
 
@@ -414,7 +414,7 @@ def test_default_foreground_code_gives_the_default_color():
 
 
 def test_background_and_other_styles_are_ignored():
-    assert output_lines("\x1b[41mtext\x1b[0m", 120) == [[("text", None, False)]]
+    assert output_lines("\x1b[41mtext\x1b[0m", 120) == [[("text", None, RED, False)]]
     assert output_lines("\x1b[3;4;7;9mtext\x1b[0m", 120) == [[("text", None, False)]]
 
 
@@ -779,6 +779,13 @@ def test_with_the_16_colors_of_a_terminal_a_program_gets_the_very_color_that_it_
     theme = recolored(KALI, "#ffffff", "#000000", pale)
     one, two = windows([[("a", written.format(31) + " https://example.com\n")], [("b", written.format(92) + "\n")]], theme=theme)
     assert one[-1] == [("x", pale[1], False), (" ", None, False), ("https://example.com", BLUE, False)] and two[-1] == [("x", pale[10], False)]
+
+
+def test_background_colors_are_kept_until_they_are_reset():
+    assert output_lines("\x1b[44mblue\x1b[49mplain", 120) == [[("blue", None, BLUE, False), ("plain", None, None, False)]]
+    assert output_lines("\x1b[100mbright\x1b[49m", 120) == [[("bright", None, DIM, False)]]
+    assert output_lines("\x1b[48;5;202mindexed\x1b[49m", 120) == [[("indexed", None, "#ff5f00", False)]]
+    assert output_lines("\x1b[48;2;10;20;30mrgb\x1b[0mplain", 120) == [[("rgb", None, "#0a141e", False), ("plain", None, None, False)]]
 
 
 def test_a_url_or_a_handle_keeps_the_color_of_the_text_where_the_one_of_the_terminal_is_hard_to_read():
